@@ -23,4 +23,18 @@ describe('docs-utils.7u.pl production Nginx & Docker ES module serving', () => {
     assert.match(nginx, /try_files\s+\$uri\s+\$uri\/\s+\/index\.html;/, 'SPA visual docs sub-routes must fall back to /index.html');
     assert.match(dockerfile, /COPY\s+nginx\.conf\s+\/etc\/nginx\/conf\.d\/default\.conf/, 'Dockerfile must copy nginx.conf into Nginx image');
   });
+
+  it('fetches private ci-workflows via Gitea Packages tarball instead of unauthenticated cross-repo git clone', () => {
+    const deployPath = path.join(ROOT_DIR, '.gitea', 'workflows', 'deploy.yml');
+    const gitignore = fs.readFileSync(path.join(ROOT_DIR, '.gitignore'), 'utf8');
+    const dockerignore = fs.readFileSync(path.join(ROOT_DIR, '.dockerignore'), 'utf8');
+    const deployYml = fs.readFileSync(deployPath, 'utf8');
+
+    assert.doesNotMatch(deployYml, /uses:\s*gkucmierz\/ci-workflows\//, 'deploy.yml must not call private ci-workflows via direct cross-repo uses:');
+    assert.match(deployYml, /\.gitea\/ci-workflows\/oss-sanitize-gate/, 'deploy.yml must invoke unpacked oss-sanitize-gate');
+    assert.match(deployYml, /\.gitea\/ci-workflows\/publish-npm-dual/, 'deploy.yml must invoke unpacked publish-npm-dual');
+    assert.match(deployYml, /\.gitea\/ci-workflows\/zero-downtime-swap/, 'deploy.yml must invoke unpacked zero-downtime-swap');
+    assert.match(gitignore, /\.gitea\/ci-workflows/, '.gitignore must exclude unpacked .gitea/ci-workflows');
+    assert.match(dockerignore, /^\.gitea$/m, '.dockerignore must exclude .gitea from Docker context');
+  });
 });
