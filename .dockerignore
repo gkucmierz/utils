@@ -1,6 +1,7 @@
 node_modules
 docs
 .git
+.gitea
 .agents
 .agent
 AGENTS.md

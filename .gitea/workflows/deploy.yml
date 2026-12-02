@@ -10,25 +10,99 @@ on:
   workflow_dispatch:
 
 jobs:
-  publish:
-    uses: gkucmierz/ci-workflows/.gitea/workflows/publish-package.yml@main
-    with:
-      runs_on: self-hosted-pl
-      run_tests: true
-      run_build: true
-      publish_private: true
-      publish_npmjs: true
-    secrets: inherit
-
-  deploy-docs:
-    name: Deploy Docs Website (docs-utils.7u.pl)
-    needs: publish
+  publish-and-deploy:
+    name: Test, Dual-Publish & Zero-Downtime Deploy (docs-utils.7u.pl)
     runs-on: self-hosted-pl
+    timeout-minutes: 15
     steps:
-      - name: Check out repository code
+      - name: Checkout repository code
         uses: actions/checkout@v4
 
-      - name: Zero-downtime Docker build & deployment
+      - name: Fetch private ci-workflows package from Gitea Packages
+        env:
+          GITEA_PKG_TOKEN: ${{ secrets.LOCAL_PACKAGE_REGISTRY || secrets.GITEA_TOKEN || github.token }}
+          GITEA_SERVER_URL: ${{ github.server_url }}
+          GITEA_OWNER: ${{ github.repository_owner }}
+          GITEA_REPO_FULL: ${{ github.repository }}
         run: |
-          docker compose build
-          docker compose up -d --remove-orphans
+          node -e '
+            const fs = require("fs");
+            const os = require("os");
+            const path = require("path");
+            const { execFileSync } = require("child_process");
+            (async () => {
+              const srv = String(process.env.GITEA_SERVER_URL || "").trim().replace(/\/+$/, "");
+              const repoFull = String(process.env.GITEA_REPO_FULL || "").trim();
+              const owner = String(
+                process.env.GITEA_OWNER ||
+                (repoFull.includes("/") ? repoFull.split("/")[0] : "")
+              ).trim();
+              if (!owner) throw new Error("Unable to resolve repository owner for ci-workflows package fetch");
+              const bases = Array.from(new Set(["http://gitea:3000", srv].filter(Boolean)));
+              const token = String(process.env.GITEA_PKG_TOKEN || "").trim();
+              const authVariants = token
+                ? [{ Authorization: `Bearer ${token}` }, { Authorization: `token ${token}` }]
+                : [{}];
+              const pkgEncoded = encodeURIComponent(`@${owner}/ci-workflows`);
+              let meta = null;
+              let activeBase = srv || "http://gitea:3000";
+              let activeHeaders = authVariants[0];
+              for (const base of bases) {
+                for (const headers of authVariants) {
+                  try {
+                    const metaUrl = `${base}/api/packages/${encodeURIComponent(owner)}/npm/${pkgEncoded}`;
+                    const metaRes = await fetch(metaUrl, { headers });
+                    if (metaRes.ok) {
+                      meta = await metaRes.json();
+                      activeBase = base;
+                      activeHeaders = headers;
+                      break;
+                    }
+                  } catch {}
+                }
+                if (meta) break;
+              }
+              if (!meta) throw new Error(`Unable to fetch @${owner}/ci-workflows metadata from Gitea Packages`);
+              const latest = meta["dist-tags"]?.latest;
+              const rawTarball = meta.versions?.[latest]?.dist?.tarball;
+              if (!rawTarball) throw new Error(`Missing tarball URL for @${owner}/ci-workflows@${latest}`);
+              const tbUrl = `${activeBase}${new URL(rawTarball).pathname}`;
+              const tbRes = await fetch(tbUrl, { headers: activeHeaders });
+              if (!tbRes.ok) throw new Error(`Tarball download HTTP ${tbRes.status} (${tbUrl})`);
+              const tgzPath = path.join(os.tmpdir(), `ci-workflows-${process.pid}.tgz`);
+              fs.writeFileSync(tgzPath, Buffer.from(await tbRes.arrayBuffer()));
+              fs.rmSync(".gitea/ci-workflows", { recursive: true, force: true });
+              fs.mkdirSync(".gitea/ci-workflows", { recursive: true });
+              execFileSync("tar", ["-xzf", tgzPath, "--strip-components=1", "-C", ".gitea/ci-workflows"]);
+              fs.rmSync(tgzPath, { force: true });
+              console.log(`Unpacked @${owner}/ci-workflows@${latest} from ${activeBase} into .gitea/ci-workflows`);
+            })().catch((err) => { console.error(err?.message || err); process.exit(1); });
+          '
+
+      - name: Install dependencies & build package + visual docs
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Unit Tests & OPSEC Gate
+        uses: ./.gitea/ci-workflows/oss-sanitize-gate
+        with:
+          run_tests: 'true'
+
+      - name: Dual-Publish Package (Gitea Packages + npmjs.org)
+        uses: ./.gitea/ci-workflows/publish-npm-dual
+        with:
+          run_build: 'false'
+          publish_private: 'true'
+          publish_npmjs: 'true'
+          private_token: ${{ secrets.LOCAL_PACKAGE_REGISTRY || secrets.GITEA_TOKEN || github.token }}
+          npm_token: ${{ secrets.NPM_AUTH_TOKEN || secrets.NPM_TOKEN }}
+
+      - name: Zero-downtime hot-swap deploy (docs-utils.7u.pl)
+        uses: ./.gitea/ci-workflows/zero-downtime-swap
+        with:
+          container_name: docs-utils
+          hot_swap_static: 'true'
+          healthcheck_url: 'https://docs-utils.7u.pl/health'
+          expected_runner_node: 'pl'
+          private_registry_token: ${{ secrets.LOCAL_PACKAGE_REGISTRY || secrets.GITEA_TOKEN || github.token }}
