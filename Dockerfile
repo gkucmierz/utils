@@ -17,7 +17,10 @@ RUN npm run docs:build
 # Stage 2: Serve the application with Nginx
 FROM nginx:stable-alpine AS production-stage
 
-# Copy the built JSDoc artifacts from the build stage
+# Copy custom Nginx config (maps .mjs -> application/javascript & SPA fallback routes)
+COPY nginx.conf /etc/nginx/conf.d/default.conf
+
+# Copy the built JSDoc + Visual Sandbox artifacts from the build stage
 COPY --from=build-stage /app/docs /usr/share/nginx/html
 
 # Expose port 80
